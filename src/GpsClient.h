@@ -2,24 +2,25 @@
 
 #include <Client.h>
 #include <Logger.h>
-#include <Worker.h>
-#include <driver/uart.h>
-#include <esp_log.h>
+#include "driver/uart.h"
 
-//#define GPS_BUFFER_SIZE 82
 #define GPS_BUFFER_SIZE 164
-#define GPS_SERIAL_BUFFER_SIZE 1024
+#define GPS_STREAM_BUFFER_SIZE 1024
 
-struct gps_config_t
-{
-    uint32_t baudrate;
+struct gps_config_t {
+    const char uuid[37];
+    int baudrate;
+    int baud_default;
     uint32_t talker_id;
-    uint8_t int_pin;
-    char uuid[37];
+    uint32_t rx_buffer;
+    uint8_t pwr_pin;
+    uint8_t uart_num;
+    uint8_t rx_pin;
+    uint8_t tx_pin;
+    uint8_t pattern_q_size;
 };
 
-typedef struct gps_data_t
-{   
+typedef struct gps_data_t {
     uint32_t talker_id;
     char uuid[37];
     unsigned int year;
@@ -41,27 +42,22 @@ typedef struct gps_data_t
     double std_alt;
 } gps_data_t;
 
-class BazGpsClient : public Worker
+class GpsClient
 {
 private:
     Logger& _log;
     gps_config_t _config;
     gps_data_t _data;
 
-    uart_config_t& _uart;
-    int _uart_port_num;
-    int _tx_pin;
-    int _rx_pin;
-    char _serial_buffer[GPS_SERIAL_BUFFER_SIZE];
-
     char _buffer[GPS_BUFFER_SIZE];
     uint8_t _idx = 0;
+    uint8_t _stream_buffer[GPS_STREAM_BUFFER_SIZE];
     bool _reading = false;
-    int _intr_alloc_flags = 0;
-    SemaphoreHandle_t _mtx;
-
     char _nmea[GPS_BUFFER_SIZE];
     TaskHandle_t _subscriber;
+    uart_event_t _event;
+    QueueHandle_t _uart_queue;
+    TaskHandle_t _task_handle = NULL;
 
     bool put(char);
     bool parse();
@@ -91,21 +87,29 @@ private:
     double convertLon(std::string&,char);
 
     bool enableGST();
+    bool disableGSV();
+    bool disableGSA();
+    bool disableGLL();
+    bool disableRMC();
     bool setBaud();
 
     void notify();
     void flush();
 
 public:
-    BazGpsClient(Logger&, gps_config_t&, uart_config_t&, int uart_port_num, int tx_pin, int rx_pin);
-    void init() override;
-    void loop() override;
-    int write(const char* msg, size_t len);
+    GpsClient(Logger&, gps_config_t&);
+    void begin();
+    void end();
+    void init();
+    void call();
+    void loop();
+    bool write_rtcm(const char* msg, size_t len);
     const char* get_nmea();
     gps_data_t* get_data();
     bool has_fix();
     void subscribe(TaskHandle_t);
     bool powerOff();
     void powerOn();
-    unsigned long _ts = 0;
+
+    static void task(void* params);
 };

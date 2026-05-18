@@ -1,90 +1,140 @@
-#include "BazGpsClient.h"
+#include "GpsClient.h"
 #include <sstream>
 #include <string>
 #include <esp32-hal.h>
 
-#define INCLUDE_vTaskSuspend 1
-#define GPS_UART_RTS (UART_PIN_NO_CHANGE)
-#define GPS_UART_CTS (UART_PIN_NO_CHANGE)
-
-
-#define GPS_RATE 100.f //hz
 #define GPS_STACK_SIZE 8196
-
-#define GPS_ENABLE_GST_MSG "$PUBX,40,GST,0,1,0,0,0,0*5A\r\n"
 #define GPS_POWEROFF_CMD {0xB5, 0x62, 0x02, 0x41, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x4D, 0x3B} 
-#define GPS_STATUS_ID 0x02
-#define GPS_SET_BAUD_MSG "$PUBX,41,2,0023,0023,230400,0*1D\r\n"
-#define GPS_INITAL_PORT_BAUD 9600
-#define GPS_BAUD_CFG_BIN {0xB5,0x62,0x06,0x00,0x14,0x00,0x01,0x00,0x00,0x00,0xD0,0x08,0x00,0x00,0x00,0x84,0x03,0x00,0x23,0x00,0x23,0x00,0x00,0x00,0x00,0x00,0xC0,0x88}
+// NMEA PUBX command to set the baud rate to 921600.
+#define GPS_SET_BAUD_921600 "$PUBX,41,1,0007,0003,921600,0*18\r\n"
+// NMEA PUBX commands to disable specific NMEA messages.
+#define GPS_DISABLE_GSV "$PUBX,40,GSV,0,0,0,0,0,0*59\r\n"
+#define GPS_DISABLE_GSA "$PUBX,40,GSA,0,0,0,0,0,0*4E\r\n"
+#define GPS_DISABLE_RMC "$PUBX,40,RMC,0,0,0,0,0,0*47\r\n"
+#define GPS_DISABLE_GLL "$PUBX,40,GLL,0,0,0,0,0,0*5C\r\n"
+// NMEA PUBX commands to enable specific NMEA messages.
+#define GPS_ENABLE_GST_MSG "$PUBX,40,GST,0,1,0,0,0,0*5A\r\n"
 
-BazGpsClient::BazGpsClient
+GpsClient::GpsClient
 (
     Logger& log,
-    gps_config_t& config,
-    uart_config_t& uart,
-    int uart_port_num,
-    int tx_pin,
-    int rx_pin
-) : Worker(GPS_RATE, GPS_STACK_SIZE),
-    _log(log),
-    _config(config),
-    _uart(uart),
-    _uart_port_num(uart_port_num),
-    _tx_pin(tx_pin),
-    _rx_pin(rx_pin)
+    gps_config_t& config
+) : _log(log),
+    _config(config)
 {
     _data.talker_id = _config.talker_id;
     memcpy(_data.uuid, _config.uuid, 37);
-    #if CONFIG_UART_ISR_IN_IRAM
-        _intr_alloc_flags = ESP_INTR_FLAG_IRAM;
-    #endif
-    if (_mtx == NULL) {
-        _mtx = xSemaphoreCreateMutex();
+}
+
+
+void GpsClient::init() {
+    powerOn();
+
+    // Device has been reset by software to change baudrate
+    int initial_baudrate = _config.baudrate;
+    if (esp_reset_reason() != ESP_RST_SW) {
+        initial_baudrate = _config.baud_default;
+    }
+    
+    uart_config_t uart_config = {
+        .baud_rate = initial_baudrate,
+        .data_bits = UART_DATA_8_BITS,
+        .parity    = UART_PARITY_DISABLE,
+        .stop_bits = UART_STOP_BITS_1,
+        .flow_ctrl = UART_HW_FLOWCTRL_DISABLE
+    };
+
+    uart_param_config(_config.uart_num, &uart_config);
+    uart_set_pin(_config.uart_num, _config.tx_pin, _config.rx_pin, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);
+    uart_driver_install(_config.uart_num, _config.rx_buffer, 0, _config.pattern_q_size, &_uart_queue, 0);
+    uart_enable_pattern_det_baud_intr(_config.uart_num, '\n', 1, 9, 0, 0);
+
+    // Reset the pattern queue
+    uart_pattern_queue_reset(_config.uart_num, 1024);
+
+    // If the default baudrate is active, command module to switch to target baudrate
+    if (initial_baudrate != _config.baudrate) {
+        setBaud();
+    }
+
+    enableGST();
+    disableGSV();
+    disableGSA();
+    disableGLL();
+    disableRMC();
+}
+
+void GpsClient::begin() {
+    if (_task_handle != NULL) {
+        return;
+    }
+    xTaskCreate(
+        GpsClient::task,
+        "gps-serial",
+        GPS_STACK_SIZE,
+        (void*) this,
+        1,
+        &_task_handle
+    );
+}
+
+void GpsClient::end() {
+    if (_task_handle != NULL) {
+        vTaskDelete(_task_handle);
     }
 }
 
-void BazGpsClient::init() {
-    setBaud();
-    enableGST();
-    powerOn();
-    xSemaphoreTake(_mtx, portMAX_DELAY);
-    ESP_ERROR_CHECK(uart_driver_install(_uart_port_num, GPS_SERIAL_BUFFER_SIZE * 2, 0, 0, NULL, _intr_alloc_flags));
-    ESP_ERROR_CHECK(uart_param_config(_uart_port_num, &_uart));
-    ESP_ERROR_CHECK(uart_set_pin(_uart_port_num, _tx_pin, _rx_pin, GPS_UART_RTS, GPS_UART_CTS));
-    xSemaphoreGive(_mtx);
+void GpsClient::call() {
+    while(true) {
+        loop();
+    }
 }
 
-void BazGpsClient::loop() {
-    
-    xSemaphoreTake(_mtx, portMAX_DELAY);
-    int len = uart_read_bytes(_uart_port_num, _serial_buffer, (GPS_SERIAL_BUFFER_SIZE - 1), 20 / portTICK_PERIOD_MS);
-    xSemaphoreGive(_mtx);
-    for (size_t idx = 0; idx < len; ++idx) {
-        uint8_t c = _serial_buffer[idx];
-        if(c == '$') {
-            _log.debug("GPS","begin reading");
-            _reading = true;
-            _idx = 0;
-        }
-        if (_reading) {
-            put(c);
-            if (c == '\n' ) {
-                std::stringstream ss;
-                ss << "read " << (unsigned int)_idx << " chars";
-                _log.debug("GPS",ss.str());
-                memset(_buffer+_idx, 0, GPS_BUFFER_SIZE - _idx);
-                if (!parse()) {
-                    _log.warn("GPS","unable to parse message");
-                    _log.warn("GPS",_buffer);
+void GpsClient::task(void* params) {
+    GpsClient* instance = (GpsClient*) params;
+    instance->call();
+    vTaskDelete(NULL);
+}
+
+void GpsClient::loop() {
+    if (xQueueReceive(_uart_queue, (void *)&_event, portMAX_DELAY)) {
+        switch (_event.type) {
+            case UART_PATTERN_DET: {
+                int pos = uart_pattern_pop_pos(_config.uart_num);
+                if (pos != -1) {
+
+                    //size_t size = _link.read(_stream_buffer, GPS_STREAM_BUFFER_SIZE);
+                    size_t size = uart_read_bytes(_config.uart_num, _stream_buffer, pos + 1, 100 / portTICK_PERIOD_MS);
+                    for (size_t idx = 0; idx < size; ++idx) {
+                        uint8_t c = _stream_buffer[idx];
+                        if(c == '$') {
+                            _log.debug("GPS","begin reading");
+                            _reading = true;
+                            _idx = 0;
+                        }
+                        if (_reading) {
+                            put(c);
+                            if (c == '\n' ) {
+                                std::stringstream ss;
+                                ss << "read " << (unsigned int)_idx << " chars";
+                                _log.debug("GPS",ss.str());
+                                memset(_buffer+_idx, 0, GPS_BUFFER_SIZE - _idx);
+                                if (!parse()) {
+                                    _log.warn("GPS","unable to parse message");
+                                    _log.warn("GPS",_buffer);
+                                }
+                                _reading = false;
+                            }
+                        }
+                    }
+
                 }
-                _reading = false;
             }
         }
     }
 }
 
-bool BazGpsClient::put(char c) {
+bool GpsClient::put(char c) {
     if (_idx < GPS_BUFFER_SIZE) {
         _buffer[_idx++] = c;
         return true;
@@ -95,7 +145,7 @@ bool BazGpsClient::put(char c) {
     return false;
 }
 
-bool BazGpsClient::parse() {
+bool GpsClient::parse() {
     if (_buffer[0] != '$' && _buffer[1] != 'G') {
         return false;
     }
@@ -258,37 +308,35 @@ bool BazGpsClient::parse() {
     }
 }
 
-int BazGpsClient::write(const char* msg, size_t len) {
-    xSemaphoreTake(_mtx, portMAX_DELAY);
-    uart_write_bytes(_uart_port_num, msg, len);
-    xSemaphoreGive(_mtx);
+bool GpsClient::write_rtcm(const char* msg, size_t len) {
+    return uart_write_bytes(_config.uart_num, msg, len);
 }
 
-bool BazGpsClient::parseDTM() {
+bool GpsClient::parseDTM() {
     _idx = 0;
     _log.debug("GPS","received DTM-message");
     return true;
 }
 
-bool BazGpsClient::parseGAQ() {
+bool GpsClient::parseGAQ() {
     _idx = 0;
     _log.debug("GPS","received GAQ-message");
     return true;
 }
 
-bool BazGpsClient::parseGBQ() {
+bool GpsClient::parseGBQ() {
     _idx = 0;
     _log.debug("GPS","received GBQ-message");
     return true;
 }
 
-bool BazGpsClient::parseGBS() {
+bool GpsClient::parseGBS() {
     _idx = 0;
     _log.debug("GPS","received GBS-message");
     return true;
 }
 
-bool BazGpsClient::parseGGA() {
+bool GpsClient::parseGGA() {
     _log.debug("GPS","received GGA-message");
     memcpy(_nmea,_buffer,_idx);
     memset(_nmea+_idx,0,GPS_BUFFER_SIZE-_idx);
@@ -300,7 +348,16 @@ bool BazGpsClient::parseGGA() {
         data[data_idx++] = str.substr(0,pos);
         str.erase(0, pos+1);
     }
-    _data.time = (atoi(data[1].substr(0,data[1].size()-3).c_str()) * 1000) + (millis() % 1000);
+
+    if (!data[1].empty() && data[1].length() >= 6) {
+        // Parse Zeit hhmmss.ss
+        uint32_t hours = atoi(data[1].substr(0, 2).c_str());
+        uint32_t minutes = atoi(data[1].substr(2, 2).c_str());
+        float seconds = atof(data[1].substr(4).c_str());
+        // In Millisekunden seit Mitternacht umrechnen
+        _data.time = hours * 3600000 + minutes * 60000 + (uint32_t)(seconds * 1000);
+    }
+
     _data.latitude = convertLat(data[2],data[3].c_str()[0]);
     _data.longitude = convertLon(data[4],data[5].c_str()[0]);
     _data.quality = atoi(data[6].c_str());
@@ -309,62 +366,61 @@ bool BazGpsClient::parseGGA() {
     _data.altitude = atof(data[9].c_str());
     _data.geoid_sep = atof(data[11].c_str());
     _idx = 0;
-    _ts = micros();
     flush();
     return true;
 }
 
-bool BazGpsClient::parseGLL() {
+bool GpsClient::parseGLL() {
     _idx = 0;
     _log.debug("GPS","received GLL-message");
     return true;
 }
 
-bool BazGpsClient::parseGLQ() {
+bool GpsClient::parseGLQ() {
     _idx = 0;
     _log.debug("GPS","received GLQ-message");
     return true;
 }
 
-bool BazGpsClient::parseGNQ() {
+bool GpsClient::parseGNQ() {
     _idx = 0;
     _log.debug("GPS","received GNQ-message");
     return true;
 }
 
-bool BazGpsClient::parseGNS() {
+bool GpsClient::parseGNS() {
     _idx = 0;
     _log.debug("GPS","received GNS-message");
     _log.info("GPS","%s",_buffer);
     return true;
 }
 
-bool BazGpsClient::parseGPQ() {
+bool GpsClient::parseGPQ() {
     _idx = 0;
     _log.debug("GPS","received GPQ-message");
     return true;
 }
 
-bool BazGpsClient::parseGQQ() {
+bool GpsClient::parseGQQ() {
     _idx = 0;
     _log.debug("GPS","received GQQ-message");
     return true;
 }
 
-bool BazGpsClient::parseGRS() {
+bool GpsClient::parseGRS() {
     _idx = 0;
     _log.debug("GPS","received GRS-message");
     return true;
 }
 
-bool BazGpsClient::parseGSA() {
+bool GpsClient::parseGSA() {
     _idx = 0;
     _log.debug("GPS","received GSA-message");
     return true;
 }
 
-bool BazGpsClient::parseGST() {
-    _log.debug("GPS","%s",_buffer);
+bool GpsClient::parseGST() {
+    _log.debug("GPS","received GST-message");
     std::string str(_buffer);
     size_t pos = 0;
     std::string data[8];
@@ -382,38 +438,38 @@ bool BazGpsClient::parseGST() {
     return true;
 }
 
-bool BazGpsClient::parseGSV() {
+bool GpsClient::parseGSV() {
     _idx = 0;
     _log.debug("GPS","received GSV-message");
     return true;
 }
 
-bool BazGpsClient::parseRLM() {
+bool GpsClient::parseRLM() {
     _idx = 0;
     _log.debug("GPS","received RLM-message");
     return true;
 }
 
-bool BazGpsClient::parseRMC() { 
+bool GpsClient::parseRMC() { 
     _idx = 0;
     _log.debug("GPS","received RMC-message");
     return true;
 }
 
-bool BazGpsClient::parseTXT() {
+bool GpsClient::parseTXT() {
     _idx = 0;
     _log.debug("GPS","received TXT-message");
     _log.error("GPS",_buffer);
     return true;
 }
 
-bool BazGpsClient::parseVLW() {
+bool GpsClient::parseVLW() {
     _idx = 0;
     _log.debug("GPS","received VLW-message");
     return true;
 }
 
-bool BazGpsClient::parseVTG() {
+bool GpsClient::parseVTG() {
     _log.debug("GPS","received VTG-message");
     std::string str(_buffer);
     size_t pos = 0;
@@ -429,7 +485,7 @@ bool BazGpsClient::parseVTG() {
     return true;
 }
 
-bool BazGpsClient::parseZDA() {
+bool GpsClient::parseZDA() {
     _log.debug("GPS","received ZDA-message");
     _log.info("GPS","%s",_buffer);
     std::string str(_buffer);
@@ -448,7 +504,7 @@ bool BazGpsClient::parseZDA() {
     return true;
 }
 
-void BazGpsClient::flush() {
+void GpsClient::flush() {
     char buffer[1024];
     snprintf(buffer,1024,
         "{\"sensor\":\"gps\","
@@ -467,9 +523,10 @@ void BazGpsClient::flush() {
         _data.speed,_data.course,_data.quality,_data.sat_cnt);
     _log.info("GPS",buffer);
     notify();
+    digitalWrite(27, HIGH);
 }
 
-double BazGpsClient::convertLat(std::string& str, char hemi) {
+double GpsClient::convertLat(std::string& str, char hemi) {
     if (str.size() != 10 ) {
         return 0.0;
     }
@@ -481,7 +538,7 @@ double BazGpsClient::convertLat(std::string& str, char hemi) {
     return ((double)degree) + minutes;
 }
 
-double BazGpsClient::convertLon(std::string& str,char hemi) {
+double GpsClient::convertLon(std::string& str,char hemi) {
     if (str.size() != 11 ) {
         return 0.0;
     }
@@ -493,57 +550,77 @@ double BazGpsClient::convertLon(std::string& str,char hemi) {
     return ((double)degree) + minutes;
 }
 
-bool BazGpsClient::enableGST() {
-    const char buffer[] = GPS_ENABLE_GST_MSG;
-    return write(buffer, sizeof(buffer));
+bool GpsClient::enableGST() {
+    const char* cmd = GPS_ENABLE_GST_MSG;
+    return uart_write_bytes(_config.uart_num, cmd, strlen(cmd));
 }
 
-bool BazGpsClient::setBaud() {
-    if (_uart.baud_rate == _config.baudrate) {
-        return 1;
-    }
-    //uint8_t buffer[] = GPS_SET_BAUD_MSG;
-    const char buffer[] = GPS_BAUD_CFG_BIN;
-    size_t ret = write(buffer, sizeof(buffer));
+bool GpsClient::disableGSV() {
+    const char* cmd = GPS_DISABLE_GSV;
+    return uart_write_bytes(_config.uart_num, cmd, strlen(cmd));
+}
+
+bool GpsClient::disableGSA() {
+    const char* cmd = GPS_DISABLE_GSA;
+    return uart_write_bytes(_config.uart_num, cmd, strlen(cmd));
+}
+
+bool GpsClient::disableGLL() {
+    const char* cmd = GPS_DISABLE_GLL;
+    return uart_write_bytes(_config.uart_num, cmd, strlen(cmd));
+}
+
+bool GpsClient::disableRMC() {
+    const char* cmd = GPS_DISABLE_RMC;
+    return uart_write_bytes(_config.uart_num, cmd, strlen(cmd));
+}
+
+bool GpsClient::setBaud() {
+    // Dieser Befehl muss angepasst werden, wenn _config.baudrate von 921600 abweicht
+    const char* cmd = GPS_SET_BAUD_921600;
+    size_t ret = uart_write_bytes(_config.uart_num, cmd, strlen(cmd));
     delay(200);
-    if (ret) {
-        ESP_ERROR_CHECK(uart_driver_install(_uart_port_num, GPS_SERIAL_BUFFER_SIZE * 2, 0, 0, NULL, _intr_alloc_flags));
-        ESP_ERROR_CHECK(uart_param_config(_uart_port_num, &_uart));
-        ESP_ERROR_CHECK(uart_set_pin(_uart_port_num, _tx_pin, _rx_pin, GPS_UART_RTS, GPS_UART_CTS));
+    if (ret > 0) {
+        _log.info("GPS", "Versuche, UART-Baudrate auf %d umzuschalten", _config.baudrate);
+        uart_set_baudrate(_config.uart_num, _config.baudrate);
     } else {
         _log.error("GPS","could not update baudrate");
     }
     return ret;
 }
 
-bool BazGpsClient::powerOff() {
-    digitalWrite(_config.int_pin, LOW);
+bool GpsClient::powerOff() {
+    if (_config.pwr_pin != -1) {
+        digitalWrite(_config.pwr_pin, LOW);
+    }
     return true;
 }
 
-void BazGpsClient::powerOn() {
-    digitalWrite(_config.int_pin, HIGH);
+void GpsClient::powerOn() {
+    if (_config.pwr_pin != -1) {
+        digitalWrite(_config.pwr_pin, HIGH);
+    }
 }
 
-const char* BazGpsClient::get_nmea() {
+const char* GpsClient::get_nmea() {
     return _nmea;
 }
 
-gps_data_t* BazGpsClient::get_data() {
+gps_data_t* GpsClient::get_data() {
     return &_data;
 }
 
-bool BazGpsClient::has_fix() {
+bool GpsClient::has_fix() {
     return (_data.quality > 0);
 }
 
-void BazGpsClient::notify() {
+void GpsClient::notify() {
     if (_subscriber != NULL) {
         uint32_t notificationValue = (uint32_t)_config.talker_id;
         xTaskNotify(_subscriber, notificationValue, eSetBits);
     }
 }
 
-void BazGpsClient::subscribe(TaskHandle_t task) {
+void GpsClient::subscribe(TaskHandle_t task) {
     _subscriber = task;
 }
