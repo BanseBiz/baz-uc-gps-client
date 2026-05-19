@@ -1,5 +1,6 @@
 #pragma once
 
+#include <Worker.h>
 #include <Client.h>
 #include <Logger.h>
 #include "driver/uart.h"
@@ -42,7 +43,7 @@ typedef struct gps_data_t {
     double std_alt;
 } gps_data_t;
 
-class GpsClient
+class GpsClient : public Worker
 {
 private:
     Logger& _log;
@@ -96,13 +97,11 @@ private:
     void notify();
     void flush();
 
+    void loop() override;
+
 public:
-    GpsClient(Logger&, gps_config_t&);
-    void begin();
-    void end();
-    void init();
-    void call();
-    void loop();
+    GpsClient(Logger&, gps_config_t&) ;
+    void init() override;
     bool write_rtcm(const char* msg, size_t len);
     const char* get_nmea();
     gps_data_t* get_data();

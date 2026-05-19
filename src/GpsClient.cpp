@@ -4,6 +4,7 @@
 #include <esp32-hal.h>
 
 #define GPS_STACK_SIZE 8196
+#define GPS_RATE 1000.0f //hz
 #define GPS_POWEROFF_CMD {0xB5, 0x62, 0x02, 0x41, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x4D, 0x3B} 
 // NMEA PUBX command to set the baud rate to 921600.
 #define GPS_SET_BAUD_921600 "$PUBX,41,1,0007,0003,921600,0*18\r\n"
@@ -19,8 +20,7 @@ GpsClient::GpsClient
 (
     Logger& log,
     gps_config_t& config
-) : _log(log),
-    _config(config)
+) : Worker(GPS_RATE,GPS_STACK_SIZE), _log(log), _config(config)
 {
     _data.talker_id = _config.talker_id;
     memcpy(_data.uuid, _config.uuid, 37);
@@ -62,38 +62,6 @@ void GpsClient::init() {
     disableGSA();
     disableGLL();
     disableRMC();
-}
-
-void GpsClient::begin() {
-    if (_task_handle != NULL) {
-        return;
-    }
-    xTaskCreate(
-        GpsClient::task,
-        "gps-serial",
-        GPS_STACK_SIZE,
-        (void*) this,
-        1,
-        &_task_handle
-    );
-}
-
-void GpsClient::end() {
-    if (_task_handle != NULL) {
-        vTaskDelete(_task_handle);
-    }
-}
-
-void GpsClient::call() {
-    while(true) {
-        loop();
-    }
-}
-
-void GpsClient::task(void* params) {
-    GpsClient* instance = (GpsClient*) params;
-    instance->call();
-    vTaskDelete(NULL);
 }
 
 void GpsClient::loop() {
