@@ -312,7 +312,7 @@ bool GpsClient::parseGGA() {
     size_t pos = 0;
     std::string data[16];
     size_t data_idx = 0;
-    while ((pos = str.find(",")) != std::string::npos) {
+    while ((pos = str.find(",")) != std::string::npos && data_idx < 16) {
         data[data_idx++] = str.substr(0,pos);
         str.erase(0, pos+1);
     }
@@ -393,7 +393,7 @@ bool GpsClient::parseGST() {
     size_t pos = 0;
     std::string data[8];
     size_t data_idx = 0;
-    while ((pos = str.find(",")) != std::string::npos) {
+    while ((pos = str.find(",")) != std::string::npos && data_idx < 8) {
         data[data_idx++] = str.substr(0,pos);
         str.erase(0, pos+1);
     }
@@ -443,7 +443,7 @@ bool GpsClient::parseVTG() {
     size_t pos = 0;
     std::string data[12];
     size_t data_idx = 0;
-    while ((pos = str.find(",")) != std::string::npos) {
+    while ((pos = str.find(",")) != std::string::npos && data_idx < 12) {
         data[data_idx++] = str.substr(0,pos);
         str.erase(0, pos+1);
     }
@@ -460,7 +460,7 @@ bool GpsClient::parseZDA() {
     size_t pos = 0;
     std::string data[9];
     size_t data_idx = 0;
-    while ((pos = str.find(",")) != std::string::npos) {
+    while ((pos = str.find(",")) != std::string::npos && data_idx < 9) {
         data[data_idx++] = str.substr(0,pos);
         str.erase(0, pos+1);
     }
